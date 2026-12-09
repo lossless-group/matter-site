@@ -15,6 +15,7 @@
  * local files in src/content/markdown-memos/ for testing purposes.
  */
 
+import { headOf } from './github-ledger';
 import { readFile, readdir } from 'node:fs/promises';
 import { join, basename } from 'node:path';
 
@@ -64,6 +65,42 @@ function getConfig() {
     forceLocalDiscovery: import.meta.env.MEMO_DISCOVERY_LOCAL === 'true',
   };
 }
+
+/* ------------------------------------------------------------ push ledger -- */
+
+/**
+ * Whether pushes to the content repo reach this site. When they do,
+ * lossless-hook-relay wakes /api/content-hook, which records the pushed head in
+ * the push ledger (github-ledger.ts), and every read below happens at that
+ * commit. A read at a fixed commit never changes, so it is cached for good and
+ * nothing re-asks GitHub on a timer.
+ *
+ * Until RELAY_FORWARD_SECRET is set on the deployment, the hook can't verify a
+ * wake-up, so reads stay on the branch with the old five-minute cache.
+ */
+const hooked = () => !!(import.meta.env.RELAY_FORWARD_SECRET ?? process.env.RELAY_FORWARD_SECRET);
+let warned = false;
+
+/** The ref every read uses: the ledger's commit when hooked, else the branch. */
+async function contentRef(): Promise<string> {
+  const config = getConfig();
+  if (!hooked()) {
+    if (!warned) {
+      warned = true;
+      console.warn('[github-content] RELAY_FORWARD_SECRET is not set: re-reading the branch every few minutes. Set it to refresh on pushes only.');
+    }
+    return config.branch;
+  }
+  try {
+    return await headOf('content', `${config.owner}/${config.repo}`, config.branch);
+  } catch (error) {
+    console.warn('[github-content] could not read the push ledger; reading the branch:', error);
+    return config.branch;
+  }
+}
+
+/** When a cached read expires: never for a commit, after `ttl` for a branch. */
+const expiry = (ref: string, ttl: number) => (ref === getConfig().branch ? Date.now() + ttl : Infinity);
 
 /**
  * Check if we're in local mode (no PAT configured, or MEMO_DISCOVERY_LOCAL=true)
@@ -160,14 +197,17 @@ export async function fetchGitHubContent(
     return fetchLocalContent(slug);
   }
 
+  const ref =
+    owner === config.owner && repo === config.repo && branch === config.branch ? await contentRef() : branch;
+
   // Check cache first
-  const cacheKey = `${owner}/${repo}/${branch}/${path}`;
+  const cacheKey = `${owner}/${repo}/${ref}/${path}`;
   const cached = contentCache.get(cacheKey);
   if (cached && cached.expires > Date.now()) {
     return cached.data;
   }
 
-  const rawUrl = `${GITHUB_RAW_BASE}/${owner}/${repo}/${branch}/${path}`;
+  const rawUrl = `${GITHUB_RAW_BASE}/${owner}/${repo}/${ref}/${path}`;
 
   try {
     const response = await fetch(rawUrl, {
@@ -196,7 +236,7 @@ export async function fetchGitHubContent(
     // Cache the result
     contentCache.set(cacheKey, {
       data: result,
-      expires: Date.now() + CACHE_TTL_MS,
+      expires: expiry(ref, CACHE_TTL_MS),
     });
 
     return result;
@@ -224,14 +264,16 @@ export async function listGitHubDirectory(
     return listLocalDirectory();
   }
 
+  const ref = await contentRef();
+
   // Check cache first
-  const cacheKey = `list:${config.owner}/${config.repo}/${config.branch}/${dirPath}`;
+  const cacheKey = `list:${config.owner}/${config.repo}/${ref}/${dirPath}`;
   const cached = listCache.get(cacheKey);
   if (cached && cached.expires > Date.now()) {
     return cached.data;
   }
 
-  const apiUrl = `${GITHUB_API_BASE}/repos/${config.owner}/${config.repo}/contents/${dirPath}?ref=${config.branch}`;
+  const apiUrl = `${GITHUB_API_BASE}/repos/${config.owner}/${config.repo}/contents/${dirPath}?ref=${ref}`;
 
   try {
     const response = await fetch(apiUrl, {
@@ -275,7 +317,7 @@ export async function listGitHubDirectory(
     // Cache the result
     listCache.set(cacheKey, {
       data: entries,
-      expires: Date.now() + CACHE_TTL_MS,
+      expires: expiry(ref, CACHE_TTL_MS),
     });
 
     return entries;
@@ -400,7 +442,7 @@ async function listCompanyVersionsGitHub(
   const config = getConfig();
   const outputsPath = `${baseDir}/${companyName}/outputs`;
 
-  const apiUrl = `${GITHUB_API_BASE}/repos/${config.owner}/${config.repo}/contents/${outputsPath}?ref=${config.branch}`;
+  const apiUrl = `${GITHUB_API_BASE}/repos/${config.owner}/${config.repo}/contents/${outputsPath}?ref=${await contentRef()}`;
 
   try {
     const response = await fetch(apiUrl, {
@@ -500,7 +542,7 @@ async function findDraftMemoGitHub(
   version: string
 ): Promise<string | null> {
   const config = getConfig();
-  const apiUrl = `${GITHUB_API_BASE}/repos/${config.owner}/${config.repo}/contents/${versionDirPath}?ref=${config.branch}`;
+  const apiUrl = `${GITHUB_API_BASE}/repos/${config.owner}/${config.repo}/contents/${versionDirPath}?ref=${await contentRef()}`;
 
   try {
     const response = await fetch(apiUrl, {
@@ -642,8 +684,11 @@ export async function getLatestMemoSlug(
   const { baseDir = 'deals' } = options || {};
   const config = getConfig();
 
+  // Local discovery reads no commit; GitHub discovery reads the ledger's.
+  const ref = config.useLocalFallback || config.forceLocalDiscovery ? config.branch : await contentRef();
+
   // Check cache first
-  const cacheKey = `latest:${companyName}`;
+  const cacheKey = `latest:${ref}:${companyName}`;
   const cached = latestMemoCache.get(cacheKey);
   if (cached && cached.expires > Date.now()) {
     console.log(`[github-content] Cache hit for latest memo: ${companyName} -> ${cached.slug}`);
@@ -666,7 +711,7 @@ export async function getLatestMemoSlug(
 
   if (versions.length === 0) {
     console.log(`[github-content] No versions found for: ${companyName}`);
-    latestMemoCache.set(cacheKey, { slug: null, expires: Date.now() + LATEST_MEMO_CACHE_TTL_MS });
+    latestMemoCache.set(cacheKey, { slug: null, expires: expiry(ref, LATEST_MEMO_CACHE_TTL_MS) });
     return null;
   }
 
@@ -684,7 +729,7 @@ export async function getLatestMemoSlug(
 
   if (parsedVersions.length === 0) {
     console.log(`[github-content] No valid versions found for: ${companyName}`);
-    latestMemoCache.set(cacheKey, { slug: null, expires: Date.now() + LATEST_MEMO_CACHE_TTL_MS });
+    latestMemoCache.set(cacheKey, { slug: null, expires: expiry(ref, LATEST_MEMO_CACHE_TTL_MS) });
     return null;
   }
 
@@ -706,7 +751,7 @@ export async function getLatestMemoSlug(
   console.log(`[github-content] Latest memo slug for ${companyName}: ${slug}`);
 
   // Cache the result
-  latestMemoCache.set(cacheKey, { slug, expires: Date.now() + LATEST_MEMO_CACHE_TTL_MS });
+  latestMemoCache.set(cacheKey, { slug, expires: expiry(ref, LATEST_MEMO_CACHE_TTL_MS) });
 
   return slug;
 }
